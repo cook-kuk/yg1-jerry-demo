@@ -1,0 +1,472 @@
+"use client"
+
+import { useState, useEffect, useCallback } from "react"
+import {
+  Brain, Zap, RefreshCw, CheckCircle2, XCircle, ArrowRight,
+  Activity, Sparkles, Clock, Eye, TrendingUp, Cpu, Lightbulb,
+  BarChart3, ArrowUpRight, Loader2, ChevronRight,
+} from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Badge } from "@/components/ui/badge"
+import { Progress } from "@/components/ui/progress"
+import { cn } from "@/lib/utils"
+import { useT } from "@/lib/store"
+
+interface LearnedPattern {
+  id: string
+  learnedAt: string
+  source: string
+  patternType: string
+  field: string
+  trigger: string
+  canonical: string
+  confidence: number
+  evidenceCount: number
+  lastSeen: string
+  verified: boolean
+}
+
+interface LearningData {
+  stats: {
+    totalInteractions: number
+    kgHitRate: number
+    llmFallbackRate: number
+    newPatternsLearned: number
+    patternsByType: Record<string, number>
+    topMissedPatterns: Array<{ message: string; count: number; lastSeen: string }>
+    recentLearnings: LearnedPattern[]
+    dailyStats: Array<{
+      date: string
+      interactions: number
+      kgHits: number
+      llmFallbacks: number
+      patternsLearned: number
+    }>
+  }
+  kgStats: {
+    entityNodes: number
+    aliasCount: number
+    numericPatterns: number
+    intentPatterns: Record<string, number>
+  }
+  patterns: LearnedPattern[]
+  timestamp: string
+}
+
+const SOURCE_LABELS: Record<string, { label: string; color: string; icon: React.ReactNode }> = {
+  "chip-selection": { label: "Chip Click", color: "bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-300", icon: <Zap className="h-3 w-3" /> },
+  "llm-fallback": { label: "LLM Learned", color: "bg-yellow-100 text-yellow-700 dark:bg-yellow-900 dark:text-yellow-300", icon: <Cpu className="h-3 w-3" /> },
+  "interaction": { label: "Auto-mined", color: "bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300", icon: <Sparkles className="h-3 w-3" /> },
+  "feedback": { label: "User Feedback", color: "bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300", icon: <Eye className="h-3 w-3" /> },
+}
+
+export default function AILearningPage() {
+  const [data, setData] = useState<LearningData | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [mining, setMining] = useState(false)
+  const [mineResult, setMineResult] = useState<string | null>(null)
+  const [training, setTraining] = useState(false)
+  const [trainResult, setTrainResult] = useState<string | null>(null)
+  const [tab, setTab] = useState<"overview" | "lifecycle" | "patterns">("overview")
+
+  const fetchData = useCallback(async () => {
+    try {
+      const res = await fetch("/api/learning")
+      if (res.ok) setData(await res.json())
+    } catch { /* ignore */ }
+    setLoading(false)
+  }, [])
+
+  useEffect(() => { fetchData() }, [fetchData])
+  useEffect(() => {
+    const t = setInterval(fetchData, 8000)
+    return () => clearInterval(t)
+  }, [fetchData])
+
+  async function handleMine() {
+    setMining(true)
+    setMineResult(null)
+    try {
+      const res = await fetch("/api/learning", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "mine" }),
+      })
+      const r = await res.json()
+      setMineResult(`${r.promoted} patterns promoted from ${r.analyzed} candidates`)
+      fetchData()
+    } catch { setMineResult("Failed") }
+    setMining(false)
+  }
+
+  async function handleTrain(count: number) {
+    setTraining(true)
+    setTrainResult(null)
+    try {
+      const res = await fetch("/api/learning", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "train", count }),
+      })
+      const r = await res.json()
+      setTrainResult(`${r.trained} interactions trained: ${r.kgHits} KG hits, ${r.llmFallbacks} LLM fallbacks, ${r.patternsLearned} new patterns learned`)
+      fetchData()
+    } catch { setTrainResult("Training failed") }
+    setTraining(false)
+  }
+
+  async function handleVerify(id: string, verified: boolean) {
+    await fetch("/api/learning", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "verify", patternId: id, verified }),
+    })
+    fetchData()
+  }
+
+  const t = useT()
+
+  if (loading) return <div className="flex items-center justify-center h-64 text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin mr-2" /> {t("로딩 중...", "Loading...")}</div>
+
+  const stats = data?.stats
+  const kgHitPct = stats ? Math.round(stats.kgHitRate * 100) : 0
+  const llmPct = stats ? Math.round(stats.llmFallbackRate * 100) : 0
+  const detPct = Math.max(0, 100 - kgHitPct - llmPct)
+
+  return (
+    <div className="flex-1 overflow-y-auto">
+      <div className="max-w-7xl mx-auto px-6 py-6 space-y-6">
+        {/* Header */}
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-2xl font-bold flex items-center gap-2">
+              <Brain className="h-7 w-7 text-purple-500" />
+              {t("AI 자기학습", "AI Self-Learning")}
+            </h1>
+            <p className="text-muted-foreground mt-1">
+              {t("모든 사용자 인터랙션에서 스스로 학습합니다 — 사람의 라벨링 없이", "Watch the system learn from every interaction — no human labels needed")}
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={fetchData}>
+              <RefreshCw className="h-4 w-4 mr-1" /> Refresh
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => handleTrain(20)} disabled={training}>
+              {training ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Zap className="h-4 w-4 mr-1" />}
+              Train 20
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => handleTrain(100)} disabled={training}>
+              {training ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Zap className="h-4 w-4 mr-1" />}
+              Train 100
+            </Button>
+            <Button size="sm" onClick={handleMine} disabled={mining} className="bg-purple-600 hover:bg-purple-700">
+              {mining ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Sparkles className="h-4 w-4 mr-1" />}
+              Mine Patterns
+            </Button>
+          </div>
+        </div>
+
+        {trainResult && (
+          <div className="bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 rounded-lg p-3 text-sm flex items-center gap-2">
+            <Zap className="h-4 w-4 text-blue-500 shrink-0" />
+            {trainResult}
+          </div>
+        )}
+        {mineResult && (
+          <div className="bg-purple-50 dark:bg-purple-950 border border-purple-200 dark:border-purple-800 rounded-lg p-3 text-sm flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-purple-500 shrink-0" />
+            {mineResult}
+          </div>
+        )}
+
+        {/* Tab selector */}
+        <div className="flex gap-1 bg-muted p-1 rounded-lg w-fit">
+          {([
+            { id: "overview", label: t("학습 과정", "Learning Process"), icon: <Activity className="h-4 w-4" /> },
+            { id: "lifecycle", label: t("패턴 생애주기", "Pattern Lifecycle"), icon: <TrendingUp className="h-4 w-4" /> },
+            { id: "patterns", label: t("학습된 패턴", "Learned Patterns"), icon: <Lightbulb className="h-4 w-4" /> },
+          ] as const).map(t => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={cn(
+                "flex items-center gap-1.5 px-4 py-2 rounded-md text-sm transition-colors",
+                tab === t.id ? "bg-background shadow-sm font-medium" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {t.icon} {t.label}
+            </button>
+          ))}
+        </div>
+
+        {/* ── TAB: Learning Process ── */}
+        {tab === "overview" && (
+          <div className="space-y-6">
+            {/* Learning Pipeline Visualization */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-lg">{t("자기지도 학습 파이프라인", "Self-Supervised Learning Pipeline")}</CardTitle>
+                <CardDescription>{t("시스템이 모든 사용자 인터랙션에서 어떻게 학습하는지", "How the system learns from every user interaction")}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div className="flex items-stretch gap-0 overflow-x-auto pb-2">
+                  {[
+                    { title: t("사용자 입력", "User Input"), desc: t("메시지 입력", "User types a message"), icon: <Activity className="h-5 w-5" />, color: "border-blue-400 bg-blue-50 dark:bg-blue-950", count: stats?.totalInteractions ?? 0, unit: t("건", "total") },
+                    { title: t("KG 조회", "KG Lookup"), desc: t("결정론적 해석 시도", "Try deterministic resolution"), icon: <Zap className="h-5 w-5" />, color: "border-green-400 bg-green-50 dark:bg-green-950", count: kgHitPct, unit: t("% 적중", "% hit") },
+                    { title: t("LLM 폴백", "LLM Fallback"), desc: t("KG가 결정 못 할 때", "When KG can't decide"), icon: <Cpu className="h-5 w-5" />, color: "border-yellow-400 bg-yellow-50 dark:bg-yellow-950", count: llmPct, unit: t("% 호출", "% calls") },
+                    { title: t("패턴 기록", "Pattern Logged"), desc: t("LLM 결과 → 후보 패턴", "LLM result → candidate pattern"), icon: <Eye className="h-5 w-5" />, color: "border-orange-400 bg-orange-50 dark:bg-orange-950", count: stats?.topMissedPatterns?.length ?? 0, unit: t("후보", "candidates") },
+                    { title: t("자동 승격", "Auto-Promote"), desc: t("3회 이상 → KG 패턴", "3+ occurrences → KG pattern"), icon: <Sparkles className="h-5 w-5" />, color: "border-purple-400 bg-purple-50 dark:bg-purple-950", count: stats?.newPatternsLearned ?? 0, unit: t("학습됨", "learned") },
+                  ].map((s, i, arr) => (
+                    <div key={s.title} className="flex items-stretch">
+                      <div className={cn("border-2 rounded-xl p-4 min-w-[160px] flex flex-col", s.color)}>
+                        <div className="flex items-center gap-2 mb-2">{s.icon}<span className="font-semibold text-sm">{s.title}</span></div>
+                        <p className="text-xs text-muted-foreground mb-3 flex-1">{s.desc}</p>
+                        <div className="text-2xl font-bold">{s.count}<span className="text-xs font-normal text-muted-foreground ml-1">{s.unit}</span></div>
+                      </div>
+                      {i < arr.length - 1 && (
+                        <div className="flex items-center px-1">
+                          <ChevronRight className="h-5 w-5 text-muted-foreground" />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Decision Source Breakdown */}
+            <div className="grid md:grid-cols-2 gap-6">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-lg">{t("의사결정 소스", "Decision Source")}</CardTitle>
+                  <CardDescription>{t("현재 의사결정이 어떻게 이루어지는지", "How decisions are made right now")}</CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div>
+                    <div className="flex justify-between text-sm mb-1">
+                      <span className="flex items-center gap-1.5"><Zap className="h-4 w-4 text-green-500" /> {t("지식 그래프", "Knowledge Graph")}</span>
+                      <span className="font-bold text-green-600">{kgHitPct}%</span>
+                    </div>
+                    <Progress value={kgHitPct} className="h-4" />
+                    <p className="text-xs text-muted-foreground mt-1">{t("즉시 (0ms) — 학습할수록 증가", "Instant (0ms) — grows as system learns")}</p>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-sm mb-1">
+                      <span className="flex items-center gap-1.5"><CheckCircle2 className="h-4 w-4 text-blue-500" /> {t("결정론적", "Deterministic")}</span>
+                      <span className="font-bold text-blue-600">{detPct}%</span>
+                    </div>
+                    <Progress value={detPct} className="h-4" />
+                    <p className="text-xs text-muted-foreground mt-1">{t("정규식 + 칩 매칭 (~1ms)", "Regex + chip matching (~1ms)")}</p>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-sm mb-1">
+                      <span className="flex items-center gap-1.5"><Cpu className="h-4 w-4 text-yellow-500" /> {t("LLM 폴백", "LLM Fallback")}</span>
+                      <span className="font-bold text-yellow-600">{llmPct}%</span>
+                    </div>
+                    <Progress value={llmPct} className="h-4" />
+                    <p className="text-xs text-muted-foreground mt-1">{t("~300ms — KG 확장 시 감소", "~300ms — shrinks as KG expands")}</p>
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Learning Signal Types */}
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-lg">{t("학습 신호", "Learning Signals")}</CardTitle>
+                  <CardDescription>{t("패턴이 어떻게 발견되는지 (사람의 라벨링 없이)", "How patterns are discovered (no human labels)")}</CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  {[
+                    { signal: t("칩 선택", "Chip Selection"), desc: t("사용자가 옵션을 클릭 → 고신뢰 별칭으로 학습", "User clicks a suggested option → learn as high-confidence alias"), conf: "90%", icon: <Zap className="h-4 w-4 text-green-500" />, color: "border-l-green-500" },
+                    { signal: t("LLM 해석", "LLM Resolution"), desc: t("KG 미스, LLM이 해결 → 중신뢰 패턴으로 학습", "KG missed, LLM resolved → learn as medium-confidence pattern"), conf: "56%", icon: <Cpu className="h-4 w-4 text-yellow-500" />, color: "border-l-yellow-500" },
+                    { signal: t("빈도 마이닝", "Frequency Mining"), desc: t("같은 LLM 폴백 3회 이상 → KG로 자동 승격", "Same LLM fallback 3+ times → auto-promote to KG"), conf: "65%+", icon: <Sparkles className="h-4 w-4 text-purple-500" />, color: "border-l-purple-500" },
+                    { signal: t("증거 누적", "Evidence Accumulation"), desc: t("반복마다 신뢰도 상승 (증거당 +2%)", "Each repeat increases confidence (+2% per evidence)"), conf: "→95%", icon: <TrendingUp className="h-4 w-4 text-blue-500" />, color: "border-l-blue-500" },
+                  ].map(s => (
+                    <div key={s.signal} className={cn("border rounded-lg p-3 border-l-4", s.color)}>
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          {s.icon}
+                          <span className="font-medium text-sm">{s.signal}</span>
+                        </div>
+                        <Badge variant="outline" className="text-xs">{s.conf}</Badge>
+                      </div>
+                      <p className="text-xs text-muted-foreground mt-1 ml-6">{s.desc}</p>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            </div>
+          </div>
+        )}
+
+        {/* ── TAB: Pattern Lifecycle ── */}
+        {tab === "lifecycle" && (
+          <div className="space-y-6">
+            {/* Lifecycle stages */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-lg">{t("패턴 생애주기", "Pattern Lifecycle")}</CardTitle>
+                <CardDescription>{t("최초 감지부터 KG 통합까지", "From first detection to KG integration")}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-0">
+                  {[
+                    { stage: t("1. 감지", "1. Detected"), desc: t("KG가 처리 못 한 쿼리를 LLM이 처리", "LLM handles a query that KG couldn't"), icon: <Eye className="h-5 w-5" />, color: "bg-gray-100 dark:bg-gray-800", items: stats?.topMissedPatterns?.filter(m => m.count === 1).length ?? 0 },
+                    { stage: t("2. 후보", "2. Candidate"), desc: t("같은 패턴 2회 이상 발견", "Same pattern seen 2+ times"), icon: <Activity className="h-5 w-5" />, color: "bg-yellow-100 dark:bg-yellow-900", items: stats?.topMissedPatterns?.filter(m => m.count >= 2 && m.count < 3).length ?? 0 },
+                    { stage: t("3. 승격", "3. Promoted"), desc: t("3회 이상 → KG에 자동 추가", "3+ occurrences → auto-added to KG"), icon: <ArrowUpRight className="h-5 w-5" />, color: "bg-purple-100 dark:bg-purple-900", items: data?.patterns.filter(p => !p.verified).length ?? 0 },
+                    { stage: t("4. 검증", "4. Verified"), desc: t("관리자 확인 → 영구 KG 노드", "Admin confirmed → permanent KG node"), icon: <CheckCircle2 className="h-5 w-5" />, color: "bg-green-100 dark:bg-green-900", items: data?.patterns.filter(p => p.verified).length ?? 0 },
+                  ].map((s, i, arr) => (
+                    <div key={s.stage}>
+                      <div className={cn("flex items-center gap-4 p-4 rounded-lg", s.color)}>
+                        <div className="shrink-0">{s.icon}</div>
+                        <div className="flex-1">
+                          <div className="font-semibold text-sm">{s.stage}</div>
+                          <div className="text-xs text-muted-foreground">{s.desc}</div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-xl font-bold">{s.items}</div>
+                          <div className="text-xs text-muted-foreground">patterns</div>
+                        </div>
+                      </div>
+                      {i < arr.length - 1 && (
+                        <div className="flex justify-center py-1">
+                          <ArrowRight className="h-4 w-4 text-muted-foreground rotate-90" />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Candidates awaiting promotion */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-lg flex items-center gap-2">
+                  <Clock className="h-5 w-5 text-orange-500" />
+                  {t("승격 대기 중", "Awaiting Promotion")}
+                </CardTitle>
+                <CardDescription>{t("증거를 축적 중인 LLM 폴백 패턴", "LLM fallback patterns accumulating evidence")}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-2">
+                  {(stats?.topMissedPatterns ?? []).length === 0 ? (
+                    <p className="text-sm text-muted-foreground text-center py-6">
+                      {t("추천 시스템을 사용하여 학습 데이터를 생성하세요", "Use the recommendation system to generate learning data")}
+                    </p>
+                  ) : (stats?.topMissedPatterns ?? []).map((m, i) => (
+                    <div key={i} className="flex items-center gap-3 border rounded-lg p-3">
+                      <div className="flex items-center justify-center h-8 w-8 rounded-full bg-muted text-xs font-bold">
+                        {m.count}x
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-mono truncate">{m.message}</p>
+                        <p className="text-xs text-muted-foreground">Last: {new Date(m.lastSeen).toLocaleString()}</p>
+                      </div>
+                      {m.count >= 3 ? (
+                        <Badge className="bg-green-600 text-xs shrink-0">Ready</Badge>
+                      ) : (
+                        <Badge variant="secondary" className="text-xs shrink-0">{3 - m.count} more needed</Badge>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        )}
+
+        {/* ── TAB: Learned Patterns ── */}
+        {tab === "patterns" && (
+          <div className="space-y-6">
+            {/* Summary */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              {Object.entries(stats?.patternsByType ?? {}).map(([type, count]) => (
+                <Card key={type}>
+                  <CardContent className="pt-4 pb-3 text-center">
+                    <div className="text-2xl font-bold">{count}</div>
+                    <div className="text-xs text-muted-foreground">{type} patterns</div>
+                  </CardContent>
+                </Card>
+              ))}
+              {Object.keys(stats?.patternsByType ?? {}).length === 0 && (
+                <Card className="col-span-full">
+                  <CardContent className="pt-6 pb-4 text-center text-muted-foreground text-sm">
+                    No patterns learned yet
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+
+            {/* Full pattern list */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-lg flex items-center gap-2">
+                  <Lightbulb className="h-5 w-5 text-yellow-500" />
+                  {t(`전체 학습된 패턴 (${data?.patterns.length ?? 0})`, `All Learned Patterns (${data?.patterns.length ?? 0})`)}
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-2">
+                  {(data?.patterns ?? []).length === 0 ? (
+                    <div className="text-center py-12 space-y-3">
+                      <Brain className="h-12 w-12 mx-auto text-muted-foreground/30" />
+                      <p className="text-muted-foreground">{t("아직 학습된 패턴이 없습니다.", "The system hasn't learned any patterns yet.")}</p>
+                      <p className="text-xs text-muted-foreground">
+                        Start using the recommendation system — every interaction teaches the AI something new.
+                      </p>
+                    </div>
+                  ) : (data?.patterns ?? []).sort((a, b) => new Date(b.learnedAt).getTime() - new Date(a.learnedAt).getTime()).map(p => {
+                    const src = SOURCE_LABELS[p.source] ?? { label: p.source, color: "bg-gray-100 text-gray-700", icon: null }
+                    return (
+                      <div key={p.id} className={cn("border rounded-lg p-4 transition-colors", p.verified && "border-green-300 bg-green-50/50 dark:bg-green-950/30")}>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-2 flex-1 min-w-0">
+                            {/* Source + type */}
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <Badge className={cn("text-xs flex items-center gap-1", src.color)}>
+                                {src.icon} {src.label}
+                              </Badge>
+                              <Badge variant="outline" className="text-xs">{p.patternType}</Badge>
+                              {p.verified && <Badge className="bg-green-600 text-xs">Verified</Badge>}
+                            </div>
+                            {/* Mapping */}
+                            <div className="flex items-center gap-2 font-mono text-sm">
+                              <code className="bg-muted px-2 py-0.5 rounded text-xs">&quot;{p.trigger}&quot;</code>
+                              <ArrowRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                              <code className="bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200 px-2 py-0.5 rounded text-xs">
+                                {p.field} = {p.canonical}
+                              </code>
+                            </div>
+                            {/* Meta */}
+                            <div className="flex items-center gap-4 text-xs text-muted-foreground">
+                              <span>Confidence: <strong>{Math.round(p.confidence * 100)}%</strong></span>
+                              <span>Evidence: <strong>{p.evidenceCount}x</strong></span>
+                              <span>Learned: {new Date(p.learnedAt).toLocaleDateString()}</span>
+                            </div>
+                          </div>
+                          {/* Verify buttons */}
+                          {!p.verified && (
+                            <div className="flex gap-1 shrink-0">
+                              <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => handleVerify(p.id, true)} title="Verify">
+                                <CheckCircle2 className="h-4 w-4 text-green-500" />
+                              </Button>
+                              <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => handleVerify(p.id, false)} title="Reject">
+                                <XCircle className="h-4 w-4 text-red-500" />
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

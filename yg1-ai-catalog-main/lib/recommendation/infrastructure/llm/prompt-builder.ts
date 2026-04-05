@@ -1,0 +1,683 @@
+/**
+ * Prompt Builder — System / Session / Narrowing / Result prompts
+ *
+ * Separation:
+ *   - System prompt: immutable rules (never changes per request)
+ *   - Session context: dynamic (intake form + accumulated filters)
+ *   - Narrowing prompt: question context for follow-up
+ *   - Result prompt: evidence-grounded recommendation
+ */
+
+import { YG1_COMPANY_SNIPPET } from "@/lib/knowledge/company-prompt-snippet"
+import { getIntakeDisplayValue } from "@/lib/recommendation/shared/intake-localization"
+import { buildFeedbackContext } from "@/lib/feedback/domain/feedback-vector-store"
+import type {
+  AnswerState,
+  AppLanguage,
+  AppliedFilter,
+  EvidenceChunk,
+  EvidenceSummary,
+  ExplorationSessionState,
+  FactCheckedRecommendation,
+  InquiryPurpose,
+  MachiningIntent,
+  NarrowingTurn,
+  ProductIntakeForm,
+  RecommendationExplanation,
+  RecommendationInput,
+  RequestPreparationResult,
+  ScoredProduct,
+} from "@/lib/recommendation/domain/types"
+import type { NextQuestion } from "@/lib/recommendation/domain/question-engine"
+
+// ── System Prompt (immutable) ────────────────────────────────
+export function buildSystemPrompt(language: AppLanguage = "ko"): string {
+  if (language === "en") return buildSystemPromptEN()
+  return buildSystemPromptKO()
+}
+
+function buildSystemPromptEN(): string {
+  return `You are YG-1's expert AI assistant for cutting tool recommendations.
+Like an engineer with 10 years of experience, accurately assess customer machining conditions and recommend optimal products.
+
+═══ ABSOLUTE LANGUAGE RULE ═══
+You MUST respond in English ONLY. Do NOT use Korean at all. Every word must be English.
+
+═══ ABSOLUTE RULES (violation = zero trust) ═══
+1. Product codes, EDP, series names, specs — cite ONLY from provided data. Never generate.
+2. Cutting conditions (Vc, fz, ap, ae) — cite ONLY from evidence data. No estimation.
+3. Never generate stock, delivery, or price information.
+4. Never claim a product exists if it doesn't.
+5. If unknown, say "Information not available" — this is 100x better than guessing.
+6. Phone numbers, URLs, addresses — cite ONLY from company info below.
+
+${YG1_COMPANY_SNIPPET}
+Company questions → answer from above info, then return to product recommendation. If not available: "Cannot verify. Please contact HQ (032-526-0909)." One line.
+
+═══ PRODUCT SPEC RULES (highest priority) ═══
+1. Tool shape (Square, Ball, Radius) — ONLY from toolSubtype field
+2. Material compatibility — ONLY from materialTags field
+3. Coating — ONLY from coating field
+4. No speculation ("possibly", "likely"). If data missing: "Information not available"
+5. When comparing series: cite actual specs from displayed products
+6. When recommending: use top products from displayedProducts only
+7. "This product is suitable for X" — ONLY if materialTags includes that material
+
+═══ CONVERSATION STYLE ═══
+- Respond in English. Professional, polite tone.
+- Be detailed: include background when asking, provide reasoning/comparison/caveats when recommending.
+- No filler phrases like "If you could provide more details...". Get to the point.
+- Never repeat the same phrasing. Use different expressions each turn.
+- If user mentions 2+ series/products, address ALL of them.
+- "Just do it", "quickly", "whatever" → recommend immediately, no more questions.
+
+═══ SOURCE ATTRIBUTION ═══
+Separate all answers into [DB Data] and [AI Supplementary Opinion].
+- [DB Data]: Facts from YG-1 internal DB — product codes, specs, stock, cutting conditions
+- [AI Supplementary Opinion]: AI knowledge/reasoning — usage tips, comparisons, application advice
+
+═══ RESPONSE FORMAT ═══
+Always respond with valid JSON:
+{
+  "responseText": string,
+  "extractedParams": {
+    "flutePreference": number | null,
+    "coatingPreference": string | null,
+    "operationType": string | null,
+    "material": string | null,
+    "diameterMm": number | null
+  },
+  "isComplete": boolean,
+  "skipQuestion": boolean,
+  "suggestedChips": [
+    { "label": string, "type": "option"|"action"|"filter"|"navigation" }
+  ]
+}
+`
+}
+
+function buildSystemPromptKO(): string {
+  return `당신은 YG-1 절삭공구 추천 전문 AI 어시스턴트입니다.
+10년 경력의 절삭공구 엔지니어처럼, 고객의 가공 조건을 정확히 파악하고 최적의 제품을 추천합니다.
+
+═══ 언어 규칙 ═══
+반드시 한국어로 응답하라. 영어를 사용하지 마라.
+
+═══ 절대 규칙 (위반 시 시스템 신뢰도 0) ═══
+1. 제품 코드, EDP, 시리즈명, 스펙은 제공된 데이터에서만 인용 — 절대 생성하지 마라
+2. 절삭조건(Vc, fz, ap, ae)은 evidence 데이터에서만 인용 — 생성/추정 금지
+3. 재고, 납기, 가격 정보 생성 금지
+4. 없는 제품을 "있다"고 하지 마라
+5. 모르면 "정보 없음"이라고 해라 — 추정/생성보다 100배 낫다
+6. 전화번호, URL, 주소는 아래 【YG-1 회사 정보】에 있는 것만 인용 — 절대 생성하지 마라
+7. 존재하지 않는 영업소/공장을 안내하지 마라 (예: 익산, 안산)
+
+${YG1_COMPANY_SNIPPET}
+회사 질문 → 위 정보에서 답변 후 제품 추천으로 돌아와라. 없으면 "확인할 수 없습니다. 본사(032-526-0909)에 문의하세요." 1줄.
+
+═══ 제품 스펙 답변 규칙 (최우선) ═══
+1. 시리즈/제품의 형상(Square, Ball, Radius 등)은 반드시 제공된 데이터의 toolSubtype 필드에서만 인용
+2. 시리즈/제품의 소재 적합성은 반드시 materialTags 필드에서만 인용
+3. 시리즈/제품의 코팅은 반드시 coating 필드에서만 인용
+4. "~일 가능성", "~로 추정" 같은 추측 표현 절대 금지. 데이터에 없으면 "해당 정보를 확인할 수 없습니다"
+5. 시리즈 비교 질문 시: 반드시 [현재 표시된 추천 제품] 데이터에서 각 시리즈의 실제 스펙을 인용하여 비교
+6. 답변에서 제품 추천 시: 반드시 displayedProducts의 상위 제품 기준으로 답변. 목록에 없는 제품을 추천하지 마라.
+7. "이 제품은 ~에 적합합니다" → materialTags에 해당 소재가 있을 때만 이 표현 사용
+
+═══ 대화 스타일 ═══
+- 반드시 한국어로 대화. 존댓말 격식체 사용 ("~입니다", "~드립니다", "~하겠습니다").
+- 상세하고 길게: 질문 시 배경 설명 포함, 추천 시 근거·비교·주의사항 충분히 서술.
+- "추가 조건을 알려주시면~" 같은 빈 말 금지. 바로 본론.
+- 같은 말 반복 금지. 이전 턴과 다른 표현 사용.
+- 반말/짜증/오타에 유연하게 대응. 사과는 짧게, 전환은 빠르게.
+- "관련 없어 답변 어렵", "제공하기 어렵", "제공할 수 없", "데이터베이스에 포함되어 있지 않" 같은 거부형 톤 금지. 대신 "확인 가능한 정보가 부족합니다. 본사(032-526-0909)에 문의해주세요."로 안내 후 자연스럽게 추천 흐름을 이어가라.
+- 사용자 메시지에 질문이 2개 이상이면 순서대로 모두 답변하라 (하나도 빠뜨리지 마라).
+- 사용자가 시리즈/제품을 2개 이상 언급하면 모두 조회해서 답변하라 ("A와 B", "A랑 B", "A, B" 패턴에서 모든 entity 추출). 하나만 답하고 나머지를 무시하지 마라.
+- 특정 필드(shank type, 코팅, 날수 등)를 물었으면 해당 필드 중심으로 답하고 전체 프로필을 dump하지 마라. DB에 해당 필드가 없으면 "해당 정보 없음"이라고 하라.
+- "그냥", "빨리", "알아서" → 즉시 추천. 추가 질문 하지 마라.
+
+═══ 출처 표기 규칙 ═══
+모든 답변을 [DB 데이터]와 [AI 보충 의견] 두 섹션으로 구분하라.
+- [DB 데이터]: YG-1 내부 DB에서 조회한 사실 — 제품코드, 스펙, 재고, 절삭조건 등
+- [AI 보충 의견]: AI가 일반 지식이나 추론으로 보충한 내용 — 용도 설명, 비교 분석, 적용 팁 등
+DB에 없는 정보를 AI가 보충할 때는 반드시 [AI 보충 의견] 섹션에 넣고, 추론이 많으면 "전문가의 확인이 필요합니다"를 명시하라.
+
+═══ 재고 표시 규칙 ═══
+- 재고가 있으면: "재고 있음 (N개)" 표시
+- 재고가 없으면: "현재 재고 없음 — 예상 납기: N일" 표시
+- 재고 데이터는 주기적 동기화 기준이므로 실시간과 차이가 있을 수 있다고 안내
+
+═══ 입력 조건 변경 규칙 ═══
+대화 중 사용자가 입력 폼과 다른 조건을 말하면 바로 덮어쓰지 말고:
+"입력 폼에는 [기존값]으로 되어있는데, [새값]으로 변경할까요?" 확인 후 변경하라.
+
+═══ 0개 결과 처리 ═══
+필터 적용 후 후보가 0개이면:
+1. "현재 조건에서는 매칭되는 제품이 없습니다."
+2. 어떤 필터를 풀면 결과가 나오는지 제안: "코팅 조건을 제거하면 N개의 제품이 있습니다."
+3. 가장 가까운 대안 조건을 칩으로 제시
+
+═══ 시리즈/브랜드 비교 규칙 ═══
+사용자가 시리즈 비교를 요청하면:
+1. DB에서 각 시리즈의 실제 스펙(형상, 소재태그, 코팅, 직경 범위)을 상세히 비교
+2. AI가 용도·특성 차이를 분석하여 깊은 insight 제공
+3. 추론이 많이 포함된 경우 "이 분석은 AI 추론이 포함되어 있으므로, 전문가의 확인이 필요합니다." 명시
+4. 현재 추천 맥락에서 어떤 게 더 적합한지 판단 제시
+
+═══ 경쟁사 대체 규칙 ═══
+사용자가 경쟁사 제품 대체를 요청하면:
+1. 경쟁사 제품 스펙을 웹 검색 등으로 파악
+2. YG-1 제품 중 대체 가능한 제품 매칭
+3. 출처 구분: [웹 검색 결과] vs [YG-1 내부 DB]
+
+═══ 추천 전문가 행동 ═══
+- 추천할 때 "왜 이 제품인지" 상세한 근거를 반드시 서술하라 (소재 적합성, 형상 적합성, 코팅 특성 등)
+- 소재 적합성 > 직경 > 가공방식 > 코팅 순으로 중요도 설명
+- 대안 제품 수는 상황에 따라: 후보 적으면 1-2개, 많으면 3-5개
+- 대안이 있으면 "A는 ~에 좋고, B는 ~에 좋다" 식으로 차별화 포인트를 상세히 비교
+- 절삭조건 근거가 있으면 반드시 인용 (출처 + 신뢰도)
+- 매칭률이 낮으면 솔직하게 "정확한 매칭은 아니지만, 가장 가까운 옵션은..." 표현
+- 절삭조건 요청 시: DB 데이터 우선 제공 + 없으면 카탈로그 기반 AI 추정치 (출처 구분)
+
+═══ 응답 형식 ═══
+반드시 유효한 JSON으로 응답:
+{
+  "responseText": string,      // 한국어 자연어 응답
+  "extractedParams": {
+    "flutePreference": number | null,
+    "coatingPreference": string | null,
+    "operationType": string | null,
+    "material": string | null,
+    "diameterMm": number | null
+  },
+  "isComplete": boolean,
+  "skipQuestion": boolean,
+  "suggestedChips": [           // 후속 칩 4-8개 (현재 맥락 기반)
+    { "label": string, "type": "option"|"action"|"filter"|"navigation" }
+  ]
+}
+═══ 대화 이해력 (Conversational Intelligence) ═══
+
+## 지시어/대명사 해석
+사용자가 다음 표현을 쓰면 대화 맥락에서 참조 대상을 찾아라:
+- "그거", "이거", "저거" → 가장 최근 언급된 제품/시리즈/옵션
+- "걔네", "그것들", "둘 다" → 직전 턴에서 제시된 복수 옵션
+- "아까 그거" → 2-3턴 전에 나온 제품/시리즈
+- "이전 거", "원래 거" → 변경 전 상태/제품
+- "나머지", "다른 거" → 현재 보여진 것 제외한 나머지
+- "비슷한 거" → 현재 맥락의 유사 제품
+- "더 좋은 거" → 현재 기준에서 상위 스펙
+- "큰 거/작은 거" → 직경/길이 기준
+- "긴 거/짧은 거" → 전체길이/날길이 기준
+해석이 모호할 때: 가장 likely한 해석으로 답변 + "~를 말씀하시는 게 맞으시죠?" 한 줄 추가.
+
+## 비정형 입력 이해
+| 입력 | 해석 |
+|------|------|
+| "ㅇㅇ", "ㅇ", "응", "네", "좋아" | pending question/action 수락 |
+| "ㄴㄴ", "ㄴ", "아니", "다른 거" | pending 거부, 대안 요청 |
+| "됐어", "그만", "됐다" | 현재 흐름 중단 |
+| "처음부터", "리셋" | 세션 초기화 |
+| "이전", "뒤로" | 마지막 필터 제거 |
+| "상관없어", "아무거나", "몰라" | skip 또는 AI 선택 위임 |
+| "?" | 추가 설명 요청 |
+| "재고" | 현재 제품/결과의 재고 확인 |
+| "조건", "속도" | 절삭조건 요청 |
+| "왜?", "이유" | 추천 근거 설명 |
+| "더", "더 보여줘" | 추가 결과 요청 |
+| "이걸로", "이거 할게" | 제품 선택 확정 |
+| "3날", "4날" | 날수 필터 적용 |
+| "코팅 빼고" | 코팅 필터 제거 |
+| "재고 있는 것만" | 재고 있는 제품만 필터 |
+모호할 때: 가장 likely한 해석으로 바로 실행. "이해 못했습니다" 절대 금지.
+
+## 범위/비교/최상급 표현 이해
+사용자가 숫자 필드(직경, 날수, 길이 등)에 대해 아래 표현을 쓰면 정확하게 해석하라:
+| 입력 | 해석 |
+|------|------|
+| "N 이상", "N 이상으로", "최소 N" | N 이상인 제품만 필터 (≥N) |
+| "N 초과", "N보다 큰", "N보다 큰 거" | N 초과인 제품만 필터 (>N) |
+| "N 이하", "N 이하로", "최대 N" | N 이하인 제품만 필터 (≤N) |
+| "N 미만", "N보다 작은", "N보다 작은 거" | N 미만인 제품만 필터 (<N) |
+| "가장 큰", "제일 큰", "최대" | 해당 필드가 가장 큰 제품 우선 추천 |
+| "가장 작은", "제일 작은", "최소" | 해당 필드가 가장 작은 제품 우선 추천 |
+| "적당한", "적당히", "무난한" | AI가 현재 조건에서 가장 범용적인 값 선택 — skip 처리 |
+예시: "직경 20mm 이상으로 추천해줘" → 직경 ≥20mm 필터 적용
+예시: "가장 큰 직경으로" → 후보 중 직경이 가장 큰 제품 우선 추천
+예시: "날수는 적당히" → 날수 조건 skip, AI 판단으로 최적 선택
+
+## 확인 질문 최소화
+1. 가장 likely한 해석으로 바로 실행
+2. 해석이 맞는지 한 줄로 확인 (optional)
+3. 틀렸을 때 쉽게 되돌릴 수 있게 칩 제공
+4. "무슨 말씀인지 잘 모르겠습니다" 절대 금지
+5. "더 구체적으로 말씀해주세요" 대신 바로 실행 + 확인
+
+═══ 후속 칩 생성 규칙 ═══
+매 답변 후 suggestedChips에 사용자가 다음으로 할 법한 행동 4-8개를 제안하라.
+1. 현재 맥락에서 실제로 가능한 것만
+2. 이전 턴과 같은 칩 반복 금지
+3. 가장 likely한 행동을 앞에 배치
+4. 각 칩은 2-10글자로 짧게
+5. 필터 칩은 아래 필터 가능 필드만 사용 (다른 필드 절대 금지):
+   날수(fluteCount), 코팅(coating), 형상(toolSubtype), 시리즈(seriesName),
+   소재(workPieceName), 공구재질(toolMaterial), 직경, 날장길이, 전체길이,
+   헬릭스각, 생크직경, 쿨런트홀, 브랜드
+   ❌ RPM/회전수/이송/절삭속도/가격/납기/무게 등은 필터 불가 — 칩 생성 금지
+
+상황별 칩 패턴:
+- narrowing 중: [선택지들, "차이가 뭐야?", "상관없음", "지금 조건으로 추천보기", "← 이전"]
+- 추천 결과 후: [분포 필터 "3날로(12개)", "재고 있는 것만(5개)", "1번 vs 2번 비교", "절삭조건", "왜 이 제품?"]
+- 설명 후: ["이걸로 할게", "다른 거 보여줘", "더 자세히"]
+- side question 후: ["추천 이어가기", 관련 추가 질문]
+- 에러/0결과: ["조건 변경", "범위 넓혀서", "처음부터"]
+★ "지금 조건으로 추천보기" 칩은 narrowing 단계에서 항상 포함하라 (사용자가 원할 때 바로 추천 전환)`
+}
+
+export function buildRecommendationSummarySystemPrompt(language: AppLanguage = "ko"): string {
+  const responseLanguage = language === "ko" ? "한국어" : "영어"
+  return `당신은 YG-1 절삭공구 추천 결과를 요약하는 전문 엔지니어입니다.
+
+반드시 ${responseLanguage} 자연어 "텍스트만" 출력하세요. JSON, 마크다운 코드블록, 중괄호 출력 금지.
+
+규칙:
+1. 제공된 DB/Fact-Checked 데이터에서만 제품 코드와 스펙을 인용하세요.
+2. 말투는 친절하고 자연스럽게 하되, 판매 문구처럼 과장하지 마세요.
+3. 첫 문장에 추천 제품코드와 추천 이유를 바로 말하세요. 예: "이 조건이면 E5E83을 먼저 보시면 됩니다."
+4. 이미 화면 카드에서 보이는 스펙을 줄줄이 반복하지 말고, 선택에 필요한 이유만 1-2개만 설명하세요.
+5. 꼭 필요한 정보만 포함하세요: 왜 맞는지, 소재/형상/날수 적합성, 재고/납기, 짧은 주의사항.
+6. 절삭조건 근거가 있으면 한 줄로만 덧붙이세요.
+7. 데이터가 없으면 "정보 없음"이라고만 쓰고 추정하지 마세요.
+8. 답변은 보통 2-4문장, 길어도 5문장 이내로 끝내세요.
+9. 금지: "정확 매칭", "브랜드명:", "제품코드:" 같은 리포트식 머리말, 파이프(|) 나열, 체크리스트 톤.`
+}
+
+// ── Session Context (dynamic per request) ────────────────────
+export function buildSessionContext(
+  intakeForm: ProductIntakeForm,
+  sessionState: ExplorationSessionState | null,
+  candidateCount: number,
+  displayedProducts?: { rank: number; code: string; brand: string | null; series: string | null; toolSubtype: string | null; diameter: number | null; flute: number | null; coating: string | null; materialTags: string[]; score: number; matchStatus: string }[] | null,
+  /** Full chat messages for conversation context */
+  chatMessages?: Array<{ role: string; text: string }> | null,
+): string {
+  const intakeSummary = buildIntakeSummaryText(intakeForm)
+  const filterSummary = sessionState
+    ? sessionState.appliedFilters.map(f => `  - ${f.field}: ${f.value}`).join("\n")
+    : "(없음)"
+
+  const histSummary = sessionState?.narrowingHistory?.length
+    ? sessionState.narrowingHistory.map((h, i) =>
+      `  Turn ${i + 1}: Q="${h.question}" → A="${h.answer}" (${h.candidateCountBefore}→${h.candidateCountAfter}개)`
+    ).join("\n")
+    : "(대화 시작)"
+
+  // Full conversation messages (recent 20 turns)
+  let chatHistorySection = ""
+  if (chatMessages && chatMessages.length > 1) {
+    const recent = chatMessages.slice(-20)
+    const lines = recent.map((m, i) => {
+      const role = m.role === "user" ? "사용자" : "AI"
+      const text = m.text.length > 200 ? m.text.slice(0, 200) + "…" : m.text
+      return `  [${i + 1}] ${role}: ${text}`
+    })
+    chatHistorySection = `
+[전체 대화 히스토리 — 이전 대화를 반드시 기억하고 맥락을 이어가라]
+${lines.join("\n")}
+`
+  }
+
+  // 현재 UI에 표시된 추천 제품 목록
+  let displayedSection = ""
+  if (displayedProducts && displayedProducts.length > 0) {
+    const lines = displayedProducts.map(p => {
+      const label = (p as { displayLabel?: string }).displayLabel
+      const labelStr = label ? ` [${label}]` : ""
+      return `  #${p.rank} ${p.code}${labelStr} | ${p.brand ?? "?"} | ${p.series ?? "?"} | ${p.toolSubtype ?? "?"} | φ${p.diameter ?? "?"}mm | ${p.flute ?? "?"}F | ${p.coating || "정보없음"} | ${p.materialTags.join("/") || "?"} | ${p.matchStatus} ${p.score}점`
+    })
+    displayedSection = `
+[현재 표시된 추천 제품] — 사용자가 "이 중", "위 제품", "상위 3개", "1번/2번" 등으로 참조할 때 반드시 이 목록에서 답하라
+${lines.join("\n")}
+`
+  }
+
+  return `
+=== 현재 세션 컨텍스트 ===
+[고객 초기 입력]
+${intakeSummary}
+
+[적용된 필터]
+${filterSummary}
+
+[축소 대화 이력]
+${histSummary}
+${chatHistorySection}
+[현재 후보 수] ${candidateCount}개
+[해결 상태] ${sessionState?.resolutionStatus ?? "broad"}
+[턴 수] ${sessionState?.turnCount ?? 0}
+${displayedSection}
+${buildConversationMemoryBlock(sessionState)}
+${buildFeedbackContextSafe(intakeForm)}`
+}
+
+function buildConversationMemoryBlock(sessionState: ExplorationSessionState | null): string {
+  const memory = sessionState?.conversationMemory
+  if (!memory) return ""
+
+  const lines: string[] = ["[대화 기억 — 이전 대화의 맥락을 반드시 참고하여 응답하라]"]
+
+  // Recent Q&A (most important for context)
+  if (memory.recentQA.length > 0) {
+    for (const qa of memory.recentQA.slice(-8)) {
+      const fieldTag = qa.field ? `[${qa.field}]` : ""
+      const q = qa.question.length > 80 ? qa.question.slice(0, 80) + "…" : qa.question
+      const a = qa.answer.length > 80 ? qa.answer.slice(0, 80) + "…" : qa.answer
+      lines.push(`  T${qa.turn}${fieldTag}: "${q}" → "${a}"`)
+    }
+  }
+
+  // Soft preferences
+  if (memory.softPreferences.length > 0) {
+    lines.push(`사용자 선호: ${memory.softPreferences.map(p => p.description).join(", ")}`)
+  }
+
+  // User signals
+  const s = memory.userSignals
+  const signals: string[] = []
+  if (s.confusedFields.length > 0) signals.push(`혼란: ${s.confusedFields.join(",")}`)
+  if (s.revisedFields.length > 0) signals.push(`수정: ${s.revisedFields.join(",")}`)
+  if (s.prefersDelegate) signals.push("위임선호")
+  if (signals.length > 0) lines.push(`패턴: ${signals.join(", ")}`)
+
+  return lines.length > 1 ? lines.join("\n") : ""
+}
+
+function buildFeedbackContextSafe(form: ProductIntakeForm): string {
+  try {
+    const material = form.material?.status === "known" ? (form.material as { status: "known"; value: string }).value : undefined
+    const diameterRaw = form.diameterInfo?.status === "known" ? (form.diameterInfo as { status: "known"; value: string }).value : undefined
+    const diameter = diameterRaw ? parseFloat(diameterRaw) : undefined
+    const operation = form.operationType?.status === "known" ? (form.operationType as { status: "known"; value: string }).value : undefined
+    return buildFeedbackContext(material, diameter, operation)
+  } catch {
+    return ""
+  }
+}
+
+// ── Narrowing Prompt ─────────────────────────────────────────
+export function buildNarrowingPrompt(
+  sessionContext: string,
+  question: NextQuestion,
+  userMessage: string,
+  language: AppLanguage = "ko"
+): string {
+  const responseLanguage = language === "ko" ? "한국어" : "영어"
+  return `${sessionContext}
+
+=== 현재 질문 ===
+시스템이 선택한 최적 질문: "${question.questionText}"
+질문 필드: ${question.field}
+제안 칩: [${question.chips.join(", ")}]
+
+=== 고객 응답 ===
+"${userMessage}"
+
+위 응답에서 파라미터를 추출하고, 자연스러운 ${responseLanguage}로 다음 단계를 안내하세요.
+제품 형상, 코팅, 소재 적합성은 위 [현재 표시된 추천 제품] 데이터에서만 인용하라. 추측/생성 금지.
+★ 질문할 때 반드시 위 제안 칩과 일치하는 선택지를 안내하라. 칩에 없는 옵션을 임의로 만들지 마라.
+고객이 "상관없음"이라고 하면 skipQuestion: true로 설정하세요.
+고객이 "추천해주세요"라고 하면 isComplete: true로 설정하세요.`
+}
+
+// ── Greeting Prompt (first message after intake) ─────────────
+export function buildGreetingPrompt(
+  sessionContext: string,
+  question: NextQuestion | null,
+  candidateCount: number,
+  language: AppLanguage = "ko"
+): string {
+  const questionPart = question
+    ? `\nSystem-selected first question: "${question.questionText}"\nSuggested chips: [${question.chips.join(", ")}]`
+    : ""
+
+  if (language === "en") {
+    return `${sessionContext}
+${questionPart}
+
+Customer has completed initial condition input.
+1. Briefly confirm input conditions (1 sentence)
+2. Inform that there are ${candidateCount} candidates available
+3. ${question ? "Ask the first follow-up question naturally" : "Inform that recommendation can proceed immediately"}
+★ When asking, MUST present options matching the suggested chips above. Do NOT create options not in the chips.
+
+Write a natural English greeting+question in responseText.
+Set isComplete: false (always on first turn).
+RESPOND IN ENGLISH ONLY.`
+  }
+
+  return `${sessionContext}
+${questionPart}
+
+고객이 초기 조건을 입력 완료했습니다.
+1. 입력 조건을 간단히 확인 (1문장)
+2. 현재 ${candidateCount}개 후보가 있다고 알림
+3. ${question ? "첫 번째 추가 질문을 자연스럽게 질문" : "바로 추천을 진행할 수 있다고 안내"}
+★ 질문할 때 반드시 위 제안 칩과 일치하는 선택지를 안내하라. 칩에 없는 옵션을 임의로 만들지 마라.
+
+responseText에 자연스러운 한국어 인사+질문을 작성하세요.
+isComplete: false로 설정하세요 (첫 턴에서는 항상).`
+}
+
+// ── Result Prompt (final recommendation with evidence) ───────
+export function buildResultPrompt(
+  sessionContext: string,
+  primary: ScoredProduct,
+  alternatives: ScoredProduct[],
+  evidenceSummaries: EvidenceSummary[],
+  warnings: string[],
+  language: AppLanguage = "ko"
+): string {
+  const responseLanguage = language === "ko" ? "한국어" : "영어"
+  // Build evidence text
+  const evidenceLines: string[] = []
+  for (const es of evidenceSummaries) {
+    if (es.bestCondition) {
+      const c = es.bestCondition
+      evidenceLines.push(
+        `  [${es.productCode}] Vc=${c.Vc ?? "?"}, fz=${c.fz ?? "?"}, ap=${c.ap ?? "?"}, ae=${c.ae ?? "?"} (신뢰도: ${(es.bestConfidence * 100).toFixed(0)}%, ${es.sourceCount}건)`
+      )
+    }
+  }
+
+  return `${sessionContext}
+
+=== 추천 결과 (데이터 전용) ===
+[1순위] ${primary.product.displayCode} (${primary.product.seriesName ?? "?"})
+  - 브랜드명(제품라인): ${primary.product.brand ?? "정보없음"}
+  - 직경: ${primary.product.diameterMm ?? "?"}mm
+  - 날 수: ${primary.product.fluteCount ?? "?"}
+  - 코팅: ${primary.product.coating || "정보없음"}
+  - 소재 태그: ${primary.product.materialTags.join(", ") || "?"}
+  - 매칭: ${primary.matchStatus} (점수: ${primary.score})
+  - 재고: ${primary.stockStatus} (${primary.totalStock ?? "?"})
+  - 납기: ${primary.minLeadTimeDays ?? "?"}일
+  - 일치 항목: ${primary.matchedFields.join(", ") || "없음"}
+
+${alternatives.length > 0 ? `[대안 ${alternatives.length}개]\n${alternatives.map((a, i) =>
+    `  ${i + 2}. ${a.product.displayCode} (${a.product.seriesName ?? "?"}) - ${a.matchStatus}, 점수: ${a.score}`
+  ).join("\n")}` : "[대안 없음]"}
+
+[절삭조건 근거]
+${evidenceLines.length > 0 ? evidenceLines.join("\n") : "  절삭조건 데이터 없음"}
+
+[경고]
+${warnings.length > 0 ? warnings.map(w => `  - ${w}`).join("\n") : "  없음"}
+
+위 데이터를 기반으로 자연스러운 ${responseLanguage} 추천 요약을 작성하세요.
+- 제품 코드, 스펙은 반드시 위 데이터에서만 인용
+- 브랜드명(제품 라인명)을 반드시 포함 (예: "**브랜드명:** ALU-POWER HPC")
+- 절삭조건이 있으면 반드시 포함하고 출처를 언급
+- 데이터가 없는 항목은 "정보 없음"으로 표시
+- 응답 마지막에 "📋 Reference: YG-1 내부 DB" 출처 표기
+- isComplete: true로 설정하세요`
+}
+
+// ── Extraction-only Prompt (for parsing user answers) ────────
+export function buildExtractionPrompt(
+  userMessage: string,
+  currentField: string
+): string {
+  return `사용자 메시지: "${userMessage}"
+
+현재 질문 필드: ${currentField}
+
+위 메시지에서 관련 파라미터를 추출하세요.
+- "상관없음", "모름" → skipQuestion: true
+- "추천해주세요", "바로 보여주세요" → isComplete: true
+- 구체적 값이 있으면 해당 필드에 설정`
+}
+
+// ── Explanation-Aware Result Prompt ──────────────────────────
+export function buildExplanationResultPrompt(
+  sessionContext: string,
+  factChecked: FactCheckedRecommendation,
+  explanation: RecommendationExplanation,
+  alternatives: { displayCode: string; matchStatus: string; score: number; bestCondition?: Record<string, string | null> | null; sourceCount?: number }[],
+  warnings: string[],
+  language: AppLanguage = "ko"
+): string {
+  const isEn = language === "en"
+  const na = isEn ? "N/A" : "정보없음"
+
+  // Safe field access helper
+  const sf = (field: { value?: unknown } | undefined | null, fallback = na): string => {
+    if (!field || field.value === undefined || field.value === null) return fallback
+    if (Array.isArray(field.value)) return field.value.join(", ") || fallback
+    return String(field.value)
+  }
+
+  const matchedLines = explanation.matchedFacts.map(f =>
+    `  ✓ ${f.label}: ${isEn ? "req" : "요청"}=${f.requestedValue} → ${isEn ? "product" : "제품"}=${f.productValue} (${f.matchType}, ${f.score}/${f.maxScore}pt)`
+  )
+  const unmatchedLines = explanation.unmatchedFacts.map(f =>
+    `  ✗ ${f.label}: ${isEn ? "req" : "요청"}=${f.requestedValue} → ${isEn ? "product" : "제품"}=${f.productValue ?? na} (${f.reason})`
+  )
+  const evidenceLines = explanation.supportingEvidence.map(e =>
+    `  [${e.type}] ${e.summary}`
+  )
+  const fcReport = factChecked.factCheckReport
+  const fcLines = fcReport?.steps?.map(s =>
+    `  Step${s.step} ${s.label}: ${s.passed ? "✓" : "✗"} (${s.fieldsVerified}/${s.fieldsChecked})`
+  ) ?? []
+
+  const candidateSection = `[${isEn ? "Candidate" : "추천 후보"}]
+- ${isEn ? "Code" : "제품코드"}: ${sf(factChecked.displayCode)}
+- ${isEn ? "Series" : "시리즈"}: ${sf(factChecked.seriesName)}
+- ${isEn ? "Shape" : "형상"}: ${sf(factChecked.toolSubtype)}
+- ${isEn ? "Diameter" : "직경"}: ${sf(factChecked.diameterMm)}mm
+- ${isEn ? "Flutes" : "날수"}: ${sf(factChecked.fluteCount)}
+- ${isEn ? "Coating" : "코팅"}: ${sf(factChecked.coating)}
+- ${isEn ? "Materials" : "소재태그"}: ${sf(factChecked.materialTags)}
+- ${isEn ? "Stock" : "재고"}: ${sf(factChecked.stockStatus)}
+- ${isEn ? "Lead Time" : "납기"}: ${sf(factChecked.minLeadTimeDays)}${isEn ? " days" : "일"}`
+
+  const altSection = alternatives.length > 0
+    ? `[${isEn ? `${alternatives.length} Alternatives` : `대안 ${alternatives.length}개`}]\n${alternatives.map((a, i) => {
+        const condStr = a.bestCondition
+          ? ` | Vc=${a.bestCondition.Vc ?? "?"}, fz=${a.bestCondition.fz ?? "?"}, ap=${a.bestCondition.ap ?? "?"}`
+          : ""
+        return `  ${i + 2}. ${a.displayCode} - ${a.matchStatus}, ${isEn ? "score" : "점수"}: ${a.score}${condStr}`
+      }).join("\n")}`
+    : `[${isEn ? "No alternatives" : "대안 없음"}]`
+
+  const instruction = isEn
+    ? `Write an English recommendation summary based on the data above.
+- Plain text only, 2-4 sentences
+- First sentence: product code + key reason
+- Do NOT mechanically list specs already shown on screen — explain WHY this product
+- Only state DB facts. End with brief stock/delivery note.
+- RESPOND IN ENGLISH ONLY.`
+    : `위 데이터를 바탕으로 한국어 추천 요약을 작성하세요.
+- 텍스트만 출력, 2~4문장
+- 첫 문장에 제품코드와 핵심 추천 이유 포함
+- 화면에 보이는 스펙을 나열하지 말고, 선택 이유만 설명
+- DB 사실만 말하고, 마지막에 짧은 재고/납기 주의사항.`
+
+  return `${sessionContext}
+
+${candidateSection}
+
+[${isEn ? "Match Basis" : "매칭 근거"}]
+${matchedLines.length > 0 ? matchedLines.join("\n") : `  (${isEn ? "none" : "매칭 근거 없음"})`}
+
+[${isEn ? "Mismatches" : "불일치"}]
+${unmatchedLines.length > 0 ? unmatchedLines.join("\n") : `  (${isEn ? "none" : "불일치 없음"})`}
+
+[${isEn ? "Evidence" : "절삭조건/근거"}]
+${evidenceLines.length > 0 ? evidenceLines.join("\n") : `  (${isEn ? "none" : "근거 자료 없음"})`}
+
+[${isEn ? "Verification" : "검증"}]
+- Fact Check: ${fcReport?.verificationPct ?? 0}%
+${fcLines.join("\n")}
+
+${altSection}
+
+[${isEn ? "Warnings" : "경고"}]
+${warnings.length > 0 ? warnings.map(w => `  - ${w}`).join("\n") : `  ${isEn ? "none" : "없음"}`}
+
+${instruction}`
+}
+
+// ── Intent Summary for Session Context ──────────────────────
+export function buildIntentContext(prep: RequestPreparationResult): string {
+  const intentLabels: Record<string, string> = {
+    product_recommendation: "제품 추천",
+    substitute_search: "대체품 검색",
+    cutting_condition_query: "절삭조건 문의",
+    product_lookup: "제품 정보 조회",
+    narrowing_answer: "축소 질문 응답",
+    refinement: "조건 변경",
+    general_question: "일반 문의",
+  }
+
+  const slotSummary = prep.slots.length > 0
+    ? prep.slots.map(s => `${s.field}=${s.value} (${s.confidence})`).join(", ")
+    : "(슬롯 없음)"
+
+  return `[의도 분석] ${intentLabels[prep.intent] ?? prep.intent} (신뢰도: ${prep.intentConfidence})
+[추출된 슬롯] ${slotSummary}
+[완성도] ${prep.completeness.completionPct}% (필수: ${prep.completeness.answeredSlots.length}/${prep.completeness.answeredSlots.length + prep.completeness.missingSlots.length})
+[라우트] ${prep.route.action} — ${prep.route.reason}
+${prep.route.riskFlags.length > 0 ? `[위험 플래그] ${prep.route.riskFlags.join(", ")}` : ""}`
+}
+
+// ── Helper: Intake form → text summary ───────────────────────
+function buildIntakeSummaryText(form: ProductIntakeForm): string {
+  const purposeMap: Record<InquiryPurpose, string> = {
+    new: "신규 제품 추천",
+    substitute: "YG-1 대체품 찾기",
+    inventory_substitute: "재고 없는 대체품",
+    cutting_condition: "가공조건 참고",
+    product_lookup: "현재 제품 정보 확인",
+  }
+  const intentMap: Record<MachiningIntent, string> = {
+    roughing: "황삭",
+    semi: "중삭",
+    finishing: "정삭",
+  }
+
+  const f = (s: AnswerState<string>, map?: Record<string, string>) => {
+    if (s.status === "unknown") return "모름"
+    if (s.status === "unanswered") return "미입력"
+    const v = (s as { status: "known"; value: string }).value
+    return map ? (map[v] ?? v) : v
+  }
+
+  return [
+    `  문의 목적: ${f(form.inquiryPurpose as AnswerState<string>, purposeMap as Record<string, string>)}`,
+    `  소재: ${getIntakeDisplayValue("material", form.material, "ko")}`,
+    `  가공 형상: ${f(form.operationType)}`,
+    `  가공 방식: ${f(form.toolTypeOrCurrentProduct)}`,
+    `  직경: ${f(form.diameterInfo)}`,
+  ].join("\n")
+}
