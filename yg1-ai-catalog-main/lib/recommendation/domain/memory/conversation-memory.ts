@@ -147,7 +147,7 @@ export function buildMemoryFromSession(
   ]
 
   for (const { field, state } of intakeFields) {
-    if (state.status === "known" && state.value != null) {
+    if (state?.status === "known" && state.value != null) {
       // Don't duplicate if already exists in persisted memory
       const existing = memory.items.find(i => i.key === `intake_${field}`)
       if (!existing) {
