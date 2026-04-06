@@ -1584,6 +1584,19 @@ export async function handleServeExploration(
   })
   const trace = new TraceCollector()
   const response = await handleServeExplorationInner(deps, form, messages, prevState, displayedProducts, language, pagination, trace)
+  if (!response) {
+    console.error("[runtime] handleServeExplorationInner returned undefined — returning fallback error response")
+    return new Response(JSON.stringify({
+      text: "일시적인 오류가 발생했습니다. 다시 시도해주세요.",
+      purpose: "question",
+      chips: ["처음부터 다시"],
+      isComplete: false,
+      recommendation: null,
+      sessionState: null,
+      evidenceSummaries: null,
+      candidateSnapshot: null,
+    }), { status: 500, headers: { "Content-Type": "application/json" } })
+  }
   traceRecommendation("runtime.handleServeExploration:output", {
     status: response.status,
     ok: response.ok,

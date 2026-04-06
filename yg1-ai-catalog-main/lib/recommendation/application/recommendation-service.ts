@@ -64,6 +64,7 @@ export class RecommendationService {
     try {
       const engine = this.resolveEngine(params.engineId)
       const messages = params.messages ?? []
+      const branch = params.intakeForm ? "session" : "legacy-chat"
       const response = params.intakeForm
         ? await engine.runSession({
             form: params.intakeForm,
@@ -78,11 +79,16 @@ export class RecommendationService {
             mode: params.mode,
           })
 
+      if (!response) {
+        console.error(`[service] Engine "${engine.engineId}" returned undefined for branch="${branch}"`)
+        throw new Error(`Engine returned no response (branch=${branch})`)
+      }
+
       traceRecommendation("service.handleRequest:output", {
         engineId: engine.engineId,
         status: response.status,
         ok: response.ok,
-        branch: params.intakeForm ? "session" : "legacy-chat",
+        branch,
       })
       return response
     } catch (error) {
