@@ -132,7 +132,7 @@ export function resolveModelInput(model?: ModelSpecifier, agentName?: AgentName)
 export function createGrokClient(): OpenAI | null {
   const apiKey = process.env.GROK_API_KEY || process.env.XAI_API_KEY || process.env.OPENAI_API_KEY
   if (!apiKey) return null
-  const baseURL = process.env.GROK_BASE_URL || process.env.OPENAI_BASE_URL || "https://api.groq.com/openai/v1"
+  const baseURL = process.env.GROK_BASE_URL || process.env.OPENAI_BASE_URL || "https://openrouter.ai/api/v1"
   return new OpenAI({ apiKey, baseURL })
 }
 
